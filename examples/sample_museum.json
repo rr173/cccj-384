@@ -1,0 +1,63 @@
+{
+  "name": "科技馆中庭-镜面导向展签-有限格点样例",
+  "description": "7x6-ish integer grid (x:0..7, y:0..5). Hand-designed routes: O1->m1(2,2)->m2(2,0)->青铜鼎; O2->m3(4,5)->m5(4,3)->pinned m0(6,3)->甲骨文; O3-S->m4(0,1)->导览图. Current m1 at (2,2) is wrongly oriented '\\' and makes O1 read 广告屏 at (2,3); rotating m1 to '/' fixes the family rules.",
+  "grid": {"width": 8, "height": 6},
+  "walls": [[6, 0], [1, 5]],
+  "occupied": [[3, 5]],
+  "reflection_table": {
+    "/": {"N": "E", "E": "N", "S": "W", "W": "S"},
+    "\\": {"N": "W", "W": "N", "S": "E", "E": "S"}
+  },
+  "observers": [
+    {"id": "O1", "cell": [0, 2], "directions": ["E"], "note": "亲子组主视廊"},
+    {"id": "O2", "cell": [7, 5], "directions": ["W"], "note": "研学组入口视点"},
+    {"id": "O3", "cell": [0, 0], "directions": ["E", "S"], "note": "拐角点，两个指定观察方向"}
+  ],
+  "mirror_slots": [[0, 1], [2, 0], [2, 2], [2, 4], [1, 3], [4, 3], [4, 5], [6, 3]],
+  "pieces": [
+    {"id": "m0", "orientations": ["/", "\\"], "pinned": true, "note": "已钉死，不可移动/转向/拆除"},
+    {"id": "m1", "orientations": ["/", "\\"]},
+    {"id": "m2", "orientations": ["/", "\\"]},
+    {"id": "m3", "orientations": ["/", "\\"]},
+    {"id": "m4", "orientations": ["/", "\\"]},
+    {"id": "m5", "orientations": ["/", "\\"]}
+  ],
+  "labels": [
+    {"id": "L_ding", "text": "青铜鼎", "cell": [5, 0], "direction": "E", "substitute": false},
+    {"id": "L_jia", "text": "甲骨文", "cell": [6, 4], "direction": "S", "substitute": false},
+    {"id": "L_ad", "text": "广告屏", "cell": [2, 3], "direction": "S", "substitute": false},
+    {"id": "L_fun", "text": "娱乐展板", "cell": [3, 3], "direction": "W", "substitute": false},
+    {"id": "L_map", "text": "导览图", "cell": [7, 1], "direction": "E", "substitute": false},
+    {"id": "L_sub", "text": "替代展签·备用", "cell": [7, 4], "direction": "W", "substitute": true,
+     "note": "备用替代签，目标布局应尽量不使用"}
+  ],
+  "current": {
+    "mirrors": [
+      {"cell": [6, 3], "piece_id": "m0", "orientation": "\\", "pinned": true},
+      {"cell": [2, 2], "piece_id": "m1", "orientation": "\\"},
+      {"cell": [2, 0], "piece_id": "m2", "orientation": "/"},
+      {"cell": [4, 5], "piece_id": "m3", "orientation": "\\"},
+      {"cell": [0, 1], "piece_id": "m4", "orientation": "\\"},
+      {"cell": [4, 3], "piece_id": "m5", "orientation": "/"}
+    ],
+    "labels": ["L_ding", "L_jia", "L_ad", "L_fun", "L_map"]
+  },
+  "groups": [
+    {"id": "family", "name": "亲子组", "observers": ["O1"],
+     "must_see": ["青铜鼎"], "forbidden": ["广告屏"]},
+    {"id": "scholar", "name": "研学组", "observers": ["O2"],
+     "must_see": ["甲骨文"], "forbidden": ["娱乐展板"]},
+    {"id": "visitor", "name": "散客组", "observers": ["O3"],
+     "must_see": ["导览图"], "forbidden": []}
+  ],
+  "renovation_rules": [
+    {"id": "family_during", "name": "亲子组-改造期", "observers": ["O1"],
+     "must_see": ["青铜鼎"], "forbidden": ["广告屏"]},
+    {"id": "scholar_during", "name": "研学组-改造期", "observers": ["O2"],
+     "must_see": ["甲骨文"], "forbidden": ["娱乐展板"]},
+    {"id": "visitor_during", "name": "散客组-改造期", "observers": ["O3"],
+     "must_see": ["导览图"], "forbidden": []}
+  ],
+  "options": {"max_layout_solutions": 4000, "max_nodes": 3000000,
+              "max_sequence_states": 200000, "time_budget_sec": 20}
+}

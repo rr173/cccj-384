@@ -1,0 +1,14 @@
+{
+  "name": "mirror-sign-planner",
+  "version": "1.0.0",
+  "description": "Integer-grid museum mirror-guided label layout planner with safe construction sequences and local HTTP API",
+  "private": true,
+  "scripts": {
+    "start": "python3 server.py",
+    "serve": "python3 server.py",
+    "test": "python3 -m unittest discover -s tests -v",
+    "selftest": "python3 cli.py selftest",
+    "demo": "python3 scripts/demo_http.py"
+  },
+  "engines": { "python": ">=3.9" }
+}

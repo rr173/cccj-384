@@ -1,0 +1,2 @@
+{"event": "session_created", "at": "2026-12-01T22:22:48.871Z", "solve_ok": true, "error": null, "event_id": "E-8992c46568"}
+{"event": "replan", "at": "2026-12-01T22:22:48.885Z", "replan_ok": true, "error": null, "plan_version": 1, "event_id": "E-aad22a08e9"}
