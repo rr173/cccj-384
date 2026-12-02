@@ -7,8 +7,11 @@
     "start": "python3 server.py",
     "serve": "python3 server.py",
     "test": "python3 -m unittest discover -s tests -v",
+    "test:borrowing": "python3 -m unittest tests.test_borrowing -v",
     "selftest": "python3 cli.py selftest",
-    "demo": "python3 scripts/demo_http.py"
+    "demo": "python3 scripts/demo_http.py",
+    "borrow:verify": "python3 scripts/verify_borrowing.py --rounds 8",
+    "check": "bash scripts/run_checks.sh"
   },
   "engines": { "python": ">=3.9" }
 }

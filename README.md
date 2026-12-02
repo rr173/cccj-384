@@ -4,9 +4,16 @@
 并为该布局计算**每一步后都满足改造期引导/禁视要求的最短单格施工序列**；
 提供本地 HTTP 服务、操作回执、追加式历史查询、现场封屏后的即时重算，以及附随的有限格点验证。
 
+在上述施工会话能力之上，本版本新增**多展厅共享库房可移动镜件借用**：
+运营登记库房实体镜件与受管展厅的既有施工会话，展厅提交带区间与有序需求的预约单，
+系统按受理顺序与字典序做精确配齐/换件/待补判定，用不可回退整数时钟办理领还，
+并把借用状态、受管会话占位与回执持久化，重启后可查询、可继续。
+
 - 纯 Python 3.9+ 标准库实现，**无第三方依赖**。
-- 全部 42 项内置有限格点断言 + 21 个 unittest（含真实 HTTP 端到端）通过。
-- 自带一个手工推演的 8×6 样例 `examples/sample_museum.json`，最优解与光路均可逐格复核。
+- 全部 42 项内置有限格点断言 + 36 个 unittest（含真实 HTTP 端到端与借用并发/重启）通过；
+  另有 `scripts/verify_borrowing.py` 的 76 项借用全规则 transcript 检查通过。
+- 自带一个手工推演的 8×6 样例 `examples/sample_museum.json`，最优解与光路均可逐格复核；
+  另附借用流程最小展厅 `examples/borrowing_hall.json`。
 
 ---
 
@@ -38,6 +45,12 @@ python3 cli.py validate examples/sample_museum.json
 # 端到端 HTTP 流程演示（进程内起服务并走完全部接口）
 python3 scripts/demo_http.py
 python3 scripts/demo_http.py --url http://127.0.0.1:8080
+
+# 共享镜件借用：76 项全规则可复跑验证（注册→预约→时钟→领还→门禁→
+# 逾期待补→并发竞争→真实快照重启），默认使用临时数据目录
+python3 scripts/verify_borrowing.py
+make borrow-verify
+python3 -m unittest tests.test_borrowing -v   # 借用专项 15 个测试
 ```
 
 服务启动后：
@@ -294,7 +307,247 @@ INCOMPLETE_REFLECTION_TABLE / DUPLICATE_ID / UNKNOWN_OBSERVER ...`）。
 
 ---
 
-## 8. 有限格点验证与测试结果
+## 8. 共享库房镜件借用（多展厅预约 / 整数时钟 / 领还 / 幂等 / 重启恢复）
+
+在既有“单格施工会话”之上新增一个共享库房借用子系统（实现：`museum_signs/borrowing.py`，
+HTTP 路由在 `museum_signs/api.py`）。它不改变原有光路求解、单格操作与改造期可见性校验，
+只在“库房实体镜件 ↔ 受管展厅会话”之间增加预约、承诺、领还与门禁。
+
+### 8.1 角色与不变量
+
+- **库房实体镜件（piece asset）**：运营用实体编号登记（如 `K1`），登记后全部在库；
+  编号是全局共享命名空间，可被多个展厅的声明集合引用。
+- **受管展厅（managed hall）**：一个展厅对应一个**已存在的施工会话** `S-...`
+  （先 `POST /api/sessions` 用任意展厅 puzzle 创建）。纳管时提交该会话**可使用的库房镜件编号集合**；
+  纳管瞬间这些镜件必须都在库房，否则 `PIECE_NOT_IN_WAREHOUSE_AT_ONBOARD`。
+  纳管后该会话的 `Session.lock` 被替换为借用服务的全局可重入锁，安装借用件走借用门禁，
+  其余单格操作与规则校验原封不动；**未纳管会话完全照常使用**。
+- **预约单（order）**：属于一个展厅（`hall_id` 即会话 id），携带半开借用区间
+  `[start, end)`（整数时钟）与**按顺序排列的需求**，每项给一组可接受镜件编号。
+  约束：整单各需求使用不同实体；同一需求整区间固定同一件；同一实体的承诺区间不得重叠
+  （半开区间 `[s1,e1)` 与 `[s2,e2)` 重叠当且仅当 `s1 < e2 且 s2 < e1`，端点相接可复用）。
+- **状态机**（`status`）：
+
+  | 状态 | 含义 |
+  |---|---|
+  | `booked` | 已受理、未领取、当前分配完整（区间内可整单领取） |
+  | `wait_supplement` | 已受理、未领取，但当前无法整单配齐（**待补**，`assignment` 含 `null`） |
+  | `picked_up` | 已在预约时段内整单领取，编号锁定给该单/该展厅 |
+  | `overdue` | 已领取且时钟到达 `end` 仍未归还；实体被隔离，真正归还前不参与任何分配 |
+  | `returned` | 整单所有镜件均已离开展厅布局，库房确认归还（终态） |
+  | `expired` | 未领单在 `end`（`clock >= end`）到期失效（终态） |
+  | `cancelled` | 未领单被取消（终态） |
+
+  实体的派生位置 `in_stock / checked_out / overdue` 由其当前持有单推导，不另设可变台账。
+
+### 8.2 分配、换件与“待补”判定（确定性、可审计）
+
+每次受理新单、推进时钟、归还或取消后，都在同一把锁内对**所有仍有效的未领单**
+（`booked` + `wait_supplement`，按受理序号 `seq` 排序）重跑精确分配器
+`canonical_allocation`（带记忆化 DFS 与节点预算，超预算才退化为同序贪心并在响应中标注
+`exact_allocation:false`；常规规模恒为精确解）：
+
+1. **受理门槛**：新单只有在它与全部仍有效未领单能**一起完整配齐**时才返回 `201`；
+   否则 `409 RESERVATION_NOT_FEASIBLE`，且**不写任何状态**，已有承诺不变。
+2. **换件**：受理新单时，分配器对整个未领集合求最优解，既有未领单的分配允许改变
+   （“未领出的单可以换件以腾出组合”）；每次变动写 `order_reassigned` 事件并在响应
+   `reassigned` 中给出 `{order_id, old, new}`。已领取单的分配冻结为固定区间承诺。
+3. **稀缺时 FIFO 保全**：存在逾期隔离实体（`overdue` 单的全部编号进入 `forbidden`，
+   对任何分配不可用）等约束导致无法全部配齐时，按受理顺序最大化保全位向量
+   （早先整单优先；某单无法配齐则标 `wait_supplement`，不占用资源，后续单继续）。
+4. **字典序平局**：在保全结果相同的等价分配中，把编号按
+   “受理顺序 → 单内需求顺序”展平，取元组字典序最小。
+   例如重叠区间下 O1 需求 `[A,B]→[B,C]`、O2 仅 `[A]` 时，A 被迫给 O2，
+   规范序列为 `[B,C,A]`。
+5. 时钟推进的转移：未领单 `end <= clock` → `expired`；已领单 `end <= clock` → `overdue`；
+   随后重判。归还会解除隔离并重判（待补单可自动恢复 `booked`）；取消会释放需求并重判；
+   登记新实体也会触发重判。
+
+### 8.3 时钟、领取、安装门禁、拆除与归还
+
+- 时钟是服务内单个整数 `clock`（初值 0），只能经
+  `POST /api/borrowing/clock/advance {"to": N}`（或 `{"advance": n}`，`n>=0`）
+  **显式推进、不可回退**；`to < clock` 返回 `409 CLOCK_ROLLBACK_FORBIDDEN`。
+  每次推进都执行 8.2 的转移与重判，响应含 `adjudication` 摘要。
+- **领取** `POST /api/borrowing/orders/{oid}/pickup`：
+  - 仅 `booked` 且 `start <= clock < end` 可领（否则 `OUTSIDE_RESERVATION_WINDOW`；
+    已过期/取消/领取分别有对应 409）；
+  - 分配必须完整，且每件编号当前**实际在库**（没有任何未归还的领取单持有它），
+    否则 `PIECE_NOT_IN_WAREHOUSE`；
+  - 成功后整单转 `picked_up`，生成领取回执 `BPR-<oid>`，这些编号即被锁定。
+- **安装门禁**（复用既有操作入口 `POST /api/sessions/{sid}/operations`，不新增操作类型）：
+  对受管会话提交 `install_mirror` 且 `piece_id` 属于该厅声明的库房编号时，
+  除原有的格位/占用/朝向/唯一性与**改造期规则校验**外，还必须满足
+  “该展厅存在一张 `picked_up` 且包含该件、且 `start <= clock < end` 的单”。
+  不满足分别返回 `409 BORROW_NOT_CHECKED_OUT` / `BORROW_DEADLINE_PASSED`，
+  并按既有机制写入 `operation_rejected` 历史；校验通过则跳过“件必须在 puzzle 台账中”
+  的目录检查（库房实体是独立台账），其余校验一条不少。
+  安装仍走原回执与续程重算逻辑。
+- **拆除**：`remove_mirror`（可带 `piece_id` 校验）完全按原施工规则确认
+  （含改造期 `rule_check`），拆除后该件从会话 `state_map` 消失即“不在场”。
+- **归还** `POST /api/borrowing/orders/{oid}/return`：库房只有在该单**所有**镜件
+  都不出现在所属会话当前布局中时才确认；仍有件在场返回
+  `409 PIECE_STILL_IN_HALL` 并列出 `present:[{piece_id,cell,orientation}]`。
+  成功生成归还回执 `BRR-<oid>`，单转 `returned`，随后自动重判。逾期单也必须先拆净
+  才能归还；归还后其隔离解除。
+
+### 8.4 并发一致性与竞争顺序
+
+HTTP 为 `ThreadingHTTPServer`，每个请求一线程。借用服务持有一把 `threading.RLock`；
+纳管时把对应 `Session.lock` 直接替换为这把锁。因此：
+
+- 预约受理/重判、时钟推进、领还、幂等记录与快照写入互斥；
+- 受管会话的施工确认（含安装门禁、状态提交、回执、续程、持久化）与借用动作共用同一把锁；
+- “归还 vs 安装”竞争被串行化为**其中一个完整先后顺序**：
+  归还先拿到锁则看到全部不在场 → 归还成功，随后安装因单已 `returned` 被门禁拒绝；
+  安装先拿到锁并确认 → 归还看到件仍在格内 → `PIECE_STILL_IN_HALL`。
+  `tests/test_borrowing.py::test_07...` 与验证脚本第 10 节以 8 轮屏障竞争断言
+  “两者恰好一个成功”且结局与加锁顺序一致（实测两种顺序都会出现）。
+
+### 8.5 请求编号幂等（领还 + 受管会话施工确认）
+
+- 请求编号可放在请求体 `request_id` / `request_no` / `idempotency_key` /
+  `client_request_id`，或请求头 `Idempotency-Key` / `X-Request-Id`
+  （头优先）。
+- 作用域为同一操作入口：`operations:<sid>`、`pickup:<oid>`、`return:<oid>`，
+  以及注册/时钟/建单/取消各自的 scope。
+- 同一编号 + 规范化请求体哈希相同：直接返回**首次成功的原始响应**
+  （同一回执号、同一时间戳、同一分配），HTTP 状态也沿用首次；
+  同一编号 + 不同内容：`409 IDEMPOTENCY_CONFLICT`。
+- 幂等记录随快照持久化，重启后重放仍得到原成功结果。未带编号的请求不做去重。
+
+### 8.6 持久化与重启
+
+- 借用状态原子快照：`$MIRROR_SIGN_DATA/borrowing_state.json`
+  （写 `*.tmp` 后 `os.replace`），内容含时钟、受理序号、实体、展厅声明、全部订单、
+  幂等记录、借用事件，以及**每个受管会话的完整恢复数据**：
+  原始 puzzle 输入、已确认 `state_map`、事件流与施工回执、`committed_goal`、
+  `active_sequence`、计数、`pinned_extra` 等。
+- 追加审计：`$MIRROR_SIGN_DATA/borrowing_events.jsonl`
+  （`pieces_registered / hall_managed / order_created / order_reassigned /
+  order_expired / order_overdue / order_picked_up / order_returned /
+  order_cancelled / adjudication / clock_advanced / borrowing_state_restored`）；
+  每个会话原有的 `history/<sid>.jsonl` 审计照旧。
+- 服务启动时 `BorrowingService(store)` 自动加载快照并把受管会话重建进 `SessionStore`
+  （共享同一把锁与门禁），因此重启后可 `GET` 每单状态/当前分配、会话布局与回执，
+  并继续推进时钟、领还与施工操作。`start.sh` 默认导出
+  `MIRROR_SIGN_DATA=/workspace/runtime_data`；测试与验证脚本一律使用临时目录，
+  不污染交付数据目录。
+
+### 8.7 HTTP 接口一览
+
+规范前缀 `/api/borrowing`；兼容别名前缀 `/api/loans`，以及
+`/api/borrowing/reservations...`（等同 `/api/borrowing/orders...`）。
+完整目录见 `GET /api/docs`。
+
+| 方法与路径 | 说明 / 关键字段 |
+|---|---|
+| `GET /api/borrowing/state` | 总览：`clock`、`pieces[]`（含派生 `location/status/holder_order_id`）、`halls[]`（含 `installed_borrowed_pieces`）、`orders[]`、`last_adjudication` |
+| `GET /api/borrowing/clock` | 当前整数时钟 |
+| `POST /api/borrowing/clock/advance` | `{"to":N}` 或 `{"advance":n}`；返回 `adjudication` |
+| `GET /api/borrowing/pieces` | 已登记实体及在库/借出/逾期派生状态 |
+| `POST /api/borrowing/pieces` | 登记实体：`{"pieces":["K1",...]}` 或 `{"items":[{"id":"K1","note":...}]}` |
+| `GET /api/borrowing/halls` | 受管展厅、声明集合、会话计数与当前已装借用件 |
+| `POST /api/borrowing/halls` | 纳管既有会话：`{"session_id":"S-..","piece_ids":["K1",...]}` |
+| `GET /api/borrowing/orders?hall_id=&status=` | 订单列表 |
+| `POST /api/borrowing/orders` | 建单（见 8.2 请求体）；`201`，响应含 `order`、`allocation.canonical_sequence/assignments`、`reassigned` |
+| `GET /api/borrowing/orders/{oid}?timeline=1` | 单状态与 `assignment`；`timeline=1` 附该单事件 |
+| `POST /api/borrowing/orders/{oid}/cancel` | 取消未领单并重判（支持请求编号） |
+| `POST /api/borrowing/orders/{oid}/pickup` | 时段内整单领取（支持请求编号/头） |
+| `POST /api/borrowing/orders/{oid}/return` | 拆净后确认归还并重判（支持请求编号/头） |
+| `GET /api/borrowing/events?type=&limit=` | 借用事件审计 |
+| `POST /api/sessions/{sid}/operations` | 原有单格操作入口；受管会话的借用件安装自动过门禁；支持 `request_id`/`Idempotency-Key` |
+
+常见错误码：`BAD_REQUEST/BAD_CLOCK/BAD_INTERVAL/INTERVAL_IN_PAST/BAD_REQUIREMENTS/
+BAD_PIECE_ID/UNKNOWN_WAREHOUSE_PIECE/PIECE_NOT_DECLARED_FOR_HALL`（400）；
+`SESSION_NOT_FOUND/ORDER_NOT_FOUND`（404）；
+`DUPLICATE_PIECE/HALL_ALREADY_MANAGED/PIECE_NOT_IN_WAREHOUSE_AT_ONBOARD/
+CLOCK_ROLLBACK_FORBIDDEN/RESERVATION_NOT_FEASIBLE/OUTSIDE_RESERVATION_WINDOW/
+ORDER_WAIT_SUPPLEMENT/ORDER_EXPIRED/ORDER_CANCELLED/ORDER_RETURNED/
+ORDER_ALREADY_PICKED_UP/ORDER_ALREADY_RETURNED/ORDER_NOT_PICKED_UP/
+ORDER_NOT_CANCELLABLE/PIECE_NOT_IN_WAREHOUSE/PIECE_STILL_IN_HALL/
+IDEMPOTENCY_CONFLICT/BORROW_NOT_CHECKED_OUT/BORROW_DEADLINE_PASSED`（409）。
+其中 `BORROW_*` 经施工操作入口返回并写入会话拒绝历史。
+
+### 8.8 本地调用说明（curl 全流程）
+
+```bash
+# 1) 启动服务（数据目录可隔离；默认 ./start.sh 使用 /workspace/runtime_data）
+MIRROR_SIGN_DATA=/tmp/borrow-demo-data python3 server.py --port 18080
+# 或 ./start.sh 18080
+
+B=http://127.0.0.1:18080
+
+# 2) 运营登记库房实体镜件（初始全部在库）
+curl -s -X POST $B/api/borrowing/pieces -H 'Content-Type: application/json' \
+  -d '{"pieces":["K1","K2"]}'
+
+# 3) 用既有施工输入创建展厅会话（仓库自带最小样例）
+SID=$(curl -s -X POST $B/api/sessions -H 'Content-Type: application/json' \
+  --data @examples/borrowing_hall.json | python3 -c 'import sys,json;print(json.load(sys.stdin)["session"]["session_id"])')
+echo "hall session: $SID"
+
+# 4) 纳管该展厅并声明可用库房镜件
+curl -s -X POST $B/api/borrowing/halls -H 'Content-Type: application/json' \
+  -d "{\"session_id\":\"$SID\",\"piece_ids\":[\"K1\",\"K2\"]}"
+
+# 5) 提交预约：[0,10)，两项有序需求（第二项只接受 K2）→ 规范分配 [K1,K2]
+OID=$(curl -s -X POST $B/api/borrowing/orders -H 'Content-Type: application/json' \
+  -d "{\"hall_id\":\"$SID\",\"start\":0,\"end\":10,
+       \"requirements\":[{\"acceptable\":[\"K1\",\"K2\"]},{\"acceptable\":[\"K2\"]}]}" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["order"]["order_id"])')
+echo "order: $OID"
+
+# 6) 推进不可回退整数时钟到区间内
+curl -s -X POST $B/api/borrowing/clock/advance -H 'Content-Type: application/json' -d '{"to":1}'
+
+# 7) 整单领取（请求编号保证重送安全）
+curl -s -X POST $B/api/borrowing/orders/$OID/pickup -H 'Content-Type: application/json' \
+  -d '{"request_id":"demo-pickup-1"}'
+
+# 8) 受管会话按原单格操作安装两件（门禁校验已领且未逾期 + 原规则校验）
+curl -s -X POST $B/api/sessions/$SID/operations -H 'Content-Type: application/json' \
+  -d '{"type":"install_mirror","cell":[1,1],"piece_id":"K1","orientation":"/","request_id":"demo-op-1"}'
+curl -s -X POST $B/api/sessions/$SID/operations -H 'Content-Type: application/json' \
+  -d '{"type":"install_mirror","cell":[2,2],"piece_id":"K2","orientation":"\\"}'
+
+# 9) 未拆净前归还被拒；按原施工规则拆除后再确认归还
+curl -s -X POST $B/api/borrowing/orders/$OID/return -H 'Content-Type: application/json' -d '{}'  # 409 PIECE_STILL_IN_HALL
+curl -s -X POST $B/api/sessions/$SID/operations -H 'Content-Type: application/json' \
+  -d '{"type":"remove_mirror","cell":[1,1],"piece_id":"K1"}'
+curl -s -X POST $B/api/sessions/$SID/operations -H 'Content-Type: application/json' \
+  -d '{"type":"remove_mirror","cell":[2,2],"piece_id":"K2"}'
+curl -s -X POST $B/api/borrowing/orders/$OID/return -H 'Content-Type: application/json' \
+  -d '{"request_id":"demo-return-1"}'
+
+# 10) 查询每单状态/当前分配与总览
+curl -s $B/api/borrowing/orders/$OID | python3 -m json.tool
+curl -s $B/api/borrowing/state | python3 -m json.tool
+```
+
+重启验证：停掉服务进程后用**同一个** `MIRROR_SIGN_DATA` 再次启动，
+`GET /api/borrowing/state`、`GET /api/sessions/$SID`、`GET /api/sessions/$SID/receipts`
+仍可查到时钟、订单、分配、已确认占位与回执，并可继续领还/施工。
+
+### 8.9 可复跑验证
+
+```bash
+make check                 # 42 内置断言 + 36 unittest + 两个 HTTP transcript（含借用 76 项）
+python3 -m unittest tests.test_borrowing -v   # 借用专项 15 个测试（真实 HTTP + 临时数据目录）
+make borrow-verify         # scripts/verify_borrowing.py 全规则 transcript（默认 8 轮竞争）
+python3 scripts/verify_borrowing.py --rounds 12 --data-dir /tmp/bv --keep-data
+```
+
+`tests/test_borrowing.py` 覆盖：分配器字典序/区间/ FIFO 待补纯函数；注册与 400/409；
+建单交换与拒绝不变量；领取窗口、幂等重放/冲突、安装门禁、拆除、归还门禁全链路；
+逾期隔离→待补→归还重判恢复；未领到期失效；取消重判；时钟不可回退；
+8 轮归还/安装竞争的线性化断言；**同数据目录新建服务模拟重启**后的状态/回执/幂等恢复与续操作；
+未纳管会话不受影响。`scripts/verify_borrowing.py` 额外以带 `[PASS]/[FAIL]` 的
+transcript 形式打印完整业务流程并在任一检查失败时以非零码退出。
+
+---
+
+## 9. 有限格点验证与测试结果
 
 - `python3 cli.py selftest`：**42/42 断言通过**，覆盖
   - 直行命中、`/` 与 `\` 反射方向、边界/墙/被占格终止；
@@ -304,11 +557,17 @@ INCOMPLETE_REFLECTION_TABLE / DUPLICATE_ID / UNKNOWN_OBSERVER ...`）。
   - 内置 8×6 样例的三级目标、m1 转向、钉死 m0 不动、四条光线文本、
     会话执行→回执→封屏下架 L_ad→重算拆除→历史/回执全链路；
   - 搬移 = 拆除+安装两步及每步规则校验。
-- `python3 -m unittest discover -s tests`：**21 个测试全部通过**，其中
+- `python3 -m unittest discover -s tests`：**36 个测试全部通过**（原 21 个 + 借用专项 15 个），其中
   `tests/test_http.py` 在随机端口真实启动 HTTP 服务，覆盖 health/docs/example、
   validate 与 400、solve（含包装别名）、selftest、会话全流程、409 拒绝、
-  封屏重算、回执/历史过滤、404 路由。
-- `python3 scripts/demo_http.py`：打印完整 HTTP 工作流 transcript，全部检查 PASS。
+  封屏重算、回执/历史过滤、404 路由；
+  `tests/test_borrowing.py` 在随机端口 + 临时数据目录覆盖第 8 节全部规则
+  （分配算法纯函数、HTTP 全链路、幂等、竞争线性化、快照重启）。
+- `python3 scripts/demo_http.py`：打印原有镜面规划 HTTP 工作流 transcript，全部检查 PASS。
+- `python3 scripts/verify_borrowing.py`：共享借用全规则 transcript，**76/76 检查通过**
+  （默认 8 轮竞争，实测两种加锁顺序均出现；含真实快照重启段）。
+- `bash scripts/run_checks.sh`（或 `make check`）：依次跑 selftest → 36 个 unittest →
+  原 HTTP demo → 借用验证，任一失败即非零退出。
 
 内置样例的手算光路（y 向下，表为经典 `/`、`\`）：
 
@@ -326,40 +585,56 @@ INCOMPLETE_REFLECTION_TABLE / DUPLICATE_ID / UNKNOWN_OBSERVER ...`）。
 
 ---
 
-## 9. 代码结构
+## 10. 代码结构
 
 ```
 workspace/
 ├── server.py            # HTTP 服务入口（python3 server.py --port 8080）
 ├── app.py               # 同上别名
 ├── cli.py               # validate / solve / selftest / serve 命令行
-├── start.sh             # 启动脚本（以 python3 -I 隔离模式运行）
+├── start.sh             # 启动脚本（默认 MIRROR_SIGN_DATA=/workspace/runtime_data）
 ├── Makefile / package.json
 ├── scripts/
-│   ├── demo_http.py     # 端到端 HTTP 演示（可连已有服务）
-│   └── run_checks.sh    # 一键全部验证
+│   ├── demo_http.py     # 原有镜面规划端到端 HTTP 演示（可连已有服务）
+│   ├── verify_borrowing.py  # 共享借用 76 项全规则可复跑验证（含竞争与重启）
+│   └── run_checks.sh    # 一键全部验证（selftest + unittest + 两个 transcript）
 ├── examples/
-│   └── sample_museum.json
+│   ├── sample_museum.json      # 8×6 手工样例
+│   └── borrowing_hall.json     # 借用流程最小受管展厅输入
 ├── tests/
 │   ├── test_core.py     # 引擎/优化/序列/会话 unittest
-│   └── test_http.py     # 真实 HTTP 端到端 unittest
+│   ├── test_http.py     # 原有真实 HTTP 端到端 unittest
+│   └── test_borrowing.py# 共享借用：分配器 + HTTP 全链路 + 竞争 + 重启（15 个）
 ├── museum_signs/
 │   ├── model.py         # 输入归一化、别名、有限格点校验、领域类型
 │   ├── engine.py        # 确定性光线追踪 + 人群规则评估
 │   ├── optimize.py      # 分层字典序精确布局搜索（惰性候选）
 │   ├── sequence.py      # 单格操作目录编号 + 最短安全序列 BFS
 │   ├── solver.py        # 布局选择与序列衔接的端到端编排
-│   ├── session.py       # 会话、回执、历史、封屏/重算、操作校验
-│   ├── api.py           # stdlib http.server REST 接口
+│   ├── session.py       # 会话、回执、历史、封屏/重算、操作校验、借用门禁挂钩
+│   ├── borrowing.py     # 共享借用：实体/展厅登记、时钟、预约分配器、领还、
+│   │                    #   幂等、FIFO 待补重判、快照持久化与重启恢复
+│   ├── api.py           # stdlib http.server REST 接口（含 /api/borrowing 路由）
 │   └── selftest.py      # 内置有限格点验证场景
-└── runtime_data/        # 运行期审计 JSONL（自动创建）与服务日志
+└── runtime_data/        # 运行期数据（自动创建）
+    ├── borrowing_state.json    # 借用状态 + 受管会话快照（重启恢复的权威文件）
+    ├── borrowing_events.jsonl  # 借用事件追加审计
+    ├── history/<S-*.jsonl>     # 各施工会话事件/回执审计
+    └── server.log
 ```
 
-## 10. 边界与默认假设
+## 11. 边界与默认假设
 
 - 面向“有限格点”（样例 48 格；搜索带节点/时间预算并如实标记截断）。
 - 仅使用 Python 标准库；Python ≥ 3.9（开发验证环境 3.11）。
-- HTTP 为单进程 `ThreadingHTTPServer` + 内存会话（每会话另写 JSONL 审计）；
-  重启进程后内存会话清空，但 `runtime_data/history/*.jsonl` 留有事件审计。
+- HTTP 为单进程 `ThreadingHTTPServer`；借用子系统用一把可重入锁把预约、领还、
+  时钟与受管会话确认串行化，保证并发结果一致与归还/安装的完整先后序。
+- 原有施工会话（未纳管）仍为内存态 + 每会话 JSONL 审计，重启后内存会话清空、
+  审计留存；**纳管的借用展厅会话**及其已确认占位、施工回执、借还/预约/时钟/幂等
+  记录则写入 `borrowing_state.json` 快照，重启后自动重建并可继续操作
+  （已用真实子进程重启验证）。测试与 `verify_borrowing.py` 默认使用临时数据目录。
+- 借用编号与展厅 puzzle 自带的镜件台账（如样例 `m0..m5`）是两套标识：
+  只有在 `POST /api/borrowing/halls` 声明过的库房编号才走借用门禁；
+  会话自身台账件的安装/转向/拆除语义完全不变。
 - 光路与规则语义在第 3 节给出了确定性定义；若评测输入采用不同的签朝向约定，
   可在输入 `options.label_direction_mode` 切换，或在 `engine.py` 单点调整。

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run all built-in verification: selftest scenarios + unittest suite + HTTP demo.
+# Run all built-in verification: selftest scenarios + unittest suite + HTTP demos.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "########## 1/3 built-in finite-grid selftest ##########"
+echo "########## 1/4 built-in finite-grid selftest ##########"
 python3 cli.py selftest > /tmp/selftest_report.json
 python3 - <<'PY'
 import json
@@ -14,10 +14,13 @@ for f in r["failures"]:
 raise SystemExit(0 if r["ok"] else 1)
 PY
 
-echo "########## 2/3 unittest suite (core + HTTP) ##########"
+echo "########## 2/4 unittest suite (core + HTTP + borrowing) ##########"
 python3 -m unittest discover -s tests -v
 
-echo "########## 3/3 end-to-end HTTP demo ##########"
+echo "########## 3/4 end-to-end HTTP demo (mirror-sign planner) ##########"
 python3 scripts/demo_http.py --port 8123
+
+echo "########## 4/4 shared mirror-borrowing verification ##########"
+python3 scripts/verify_borrowing.py --rounds 8
 
 echo "ALL CHECKS PASSED"

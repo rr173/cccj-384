@@ -78,6 +78,22 @@ def op_from_dict(d: Mapping[str, Any]) -> Op:
     )
 
 
+def invoke_borrow_gate(session: "Session", pid: Optional[str]) -> bool:
+    """Apply the shared-warehouse install gate for a managed session.
+
+    Returns ``True`` when ``pid`` is a warehouse asset declared for this hall
+    and the install is currently lawful (the hall picked the containing order
+    and the clock is before the return deadline).  Returns ``False`` when the
+    id is outside the borrowing overlay, so the legacy puzzle-catalog rules
+    apply unchanged.  The gate raises :class:`OperationRejected` for a declared
+    borrowed piece that cannot be installed at the current clock.
+    """
+    gate = getattr(session, "borrow_gate", None)
+    if gate is None or pid is None:
+        return False
+    return bool(gate(session.sid, pid))
+
+
 # Request field aliases -> canonical operation kind.
 _KIND_ALIASES = {
     "install_mirror": KIND_INSTALL_M, "install-mirror": KIND_INSTALL_M,
@@ -215,6 +231,11 @@ class SessionStore:
             raise KeyError(sid)
         return s
 
+    def add_restored(self, s: Session) -> None:
+        """Register a session reconstructed from a persistence snapshot."""
+        with self._lock:
+            self._sessions[s.sid] = s
+
     def list(self) -> List[Dict[str, Any]]:
         with self._lock:
             return [{
@@ -294,13 +315,18 @@ def _resolve_request_op(session: Session, req: Mapping[str, Any]) -> Op:
         ori = norm_orientation(ori)
         if ori not in puzzle.table:
             raise OperationRejected("UNKNOWN_ORIENTATION", f"orientation {ori!r} not in reflection table")
-        if puzzle.inventory_mode:
+        # Shared-warehouse borrowed pieces are gated by the borrowing service
+        # (checked out by this hall and before the return deadline) and are not
+        # required to exist in the puzzle's own piece catalog.
+        borrowed = invoke_borrow_gate(session, pid)
+        if not borrowed and puzzle.inventory_mode:
             piece = puzzle.piece(pid)
             if piece is None:
                 raise OperationRejected("UNKNOWN_PIECE", f"piece {pid!r} not in catalog")
             if ori not in piece.orientations:
                 raise OperationRejected("ORIENTATION_NOT_ALLOWED",
                                        f"piece {pid} cannot take orientation {ori!r}")
+        if puzzle.inventory_mode or borrowed:
             for c, o in session.state_map.items():
                 if o is not None and o[0] == "M" and o[1] == pid and c != cell:
                     raise OperationRejected("PIECE_ALREADY_PLACED",
@@ -389,12 +415,14 @@ def validate_concrete_op(session: Session, op: Op) -> None:
         if cur is not None:
             raise OperationRejected("CELL_OCCUPIED", f"cell {c} occupied by {occ_to_json(cur)}")
         pid = op.piece_id
-        if puzzle.inventory_mode:
+        borrowed = invoke_borrow_gate(session, pid)
+        if not borrowed and puzzle.inventory_mode:
             if pid is None or puzzle.piece(pid) is None:
                 raise OperationRejected("UNKNOWN_PIECE", f"piece {pid!r} not in catalog")
             if ori not in puzzle.piece(pid).orientations:
                 raise OperationRejected("ORIENTATION_NOT_ALLOWED",
                                        f"piece {pid} cannot use {ori!r}")
+        if puzzle.inventory_mode or borrowed:
             for cc, o in session.state_map.items():
                 if o is not None and o[0] == "M" and o[1] == pid and cc != c:
                     raise OperationRejected("PIECE_ALREADY_PLACED",

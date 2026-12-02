@@ -1,0 +1,24 @@
+{
+  "name": "共享镜件借用-示例展厅",
+  "description": "Minimal managed hall construction session used by the shared warehouse mirror-borrowing walkthrough. It has two installable slots and empty rule sets so lawful borrowed-mirror installs pass the unchanged per-step visibility check. Warehouse entity ids (e.g. K1) are registered separately via POST /api/borrowing/pieces and declared via POST /api/borrowing/halls.",
+  "grid": {"width": 4, "height": 4},
+  "reflection_table": {
+    "/": {"N": "E", "E": "N", "S": "W", "W": "S"},
+    "\\": {"N": "W", "W": "N", "S": "E", "E": "S"}
+  },
+  "observers": [
+    {"id": "O1", "cell": [0, 0], "directions": ["E"]}
+  ],
+  "mirror_slots": [[1, 1], [2, 2]],
+  "pieces": [
+    {"id": "hall-own", "orientations": ["/", "\\"]}
+  ],
+  "labels": [],
+  "groups": [
+    {"id": "hall-rule", "name": "示例厅无强制可见文本", "must_see": [], "forbidden": []}
+  ],
+  "renovation_rules": [
+    {"id": "hall-during", "name": "示例厅改造期规则（空）", "observers": ["O1"],
+     "must_see": [], "forbidden": []}
+  ]
+}
